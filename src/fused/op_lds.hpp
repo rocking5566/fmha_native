@@ -197,10 +197,26 @@ __device__ __forceinline__ void async_copy_k_subtile(
     const int warp_id = threadIdx.x >> 6;
 
     const int d_in_chunk = (lane_id & 15) * 2;           // 0,2,...,30 (K-dim)
-    const int n_base     = (lane_id >> 4) * 4 + warp_id; // seqlen_k position
+    const int n_base     = (lane_id >> 4) * 4 + warp_id; // seqlen_k position (per-lane)
 
     const int stride_bytes = stride_k * 2;               // bf16 stride -> bytes
-    const int m0_base = buf_base_bytes(buf_idx) + warp_id * 0x110;
+
+    // SCALARIZE the LDS-destination (m0) base. warp_id is wave-uniform
+    // (threadIdx.x>>6 is constant across a 64-lane wave), but it is DERIVED from a
+    // VGPR (threadIdx.x lives in v0), so without a hint the backend computes
+    // m0_base in a VGPR — and under this kernel's register pressure it then SPILLS
+    // the four wave-uniform per-issue bases to scratch and RELOADS them every KV
+    // iteration. Each reload is a scratch_load (VMEM) that forces an
+    // s_waitcnt vmcnt(0), draining the in-flight K/V prefetch this very async copy
+    // is meant to overlap. readfirstlane forces warp_id_s into an SGPR so m0_base
+    // (and the compile-time per-issue offsets) stay scalar; m0 — the per-wave LDS
+    // write pointer buffer_load...lds programs — is a SCALAR register anyway, so
+    // the backend can load it directly with no VGPR round-trip and no spill. This
+    // is a pure address-domain change: the addresses produced are identical, so
+    // numerics/behaviour are untouched. n_base above keeps the ordinary (per-lane)
+    // warp_id because the source byte offset IS divergent and must stay in a VGPR.
+    const int warp_id_s = __builtin_amdgcn_readfirstlane(warp_id);
+    const int m0_base = buf_base_bytes(buf_idx) + warp_id_s * 0x110;
 
     // Source byte offset of K[kv_offset + n_base, k_col_offset + d_in_chunk] for
     // issue 0. The tile-VARIANT part (kv_offset*stride) arrives pre-multiplied as
